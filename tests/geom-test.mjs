@@ -18,6 +18,7 @@ const timers = []; // {ms, cb, id}
 let timerId = 0;
 const GLib = {
   PRIORITY_DEFAULT: 0,
+  PRIORITY_DEFAULT_IDLE: 200,
   SOURCE_REMOVE: false,
   SOURCE_CONTINUE: true,
   build_filenamev: arr => arr.join('/'),
@@ -27,6 +28,7 @@ const GLib = {
     : [false, null],
   file_set_contents: (path, data) => { files[path] = data; return true; },
   timeout_add: (prio, ms, cb) => { timers.push({ms, cb, id: ++timerId}); return timerId; },
+  idle_add: (prio, cb) => { idles.push(cb); return ++timerId; },
 };
 function runTimers() {
   let guard = 0;
@@ -36,9 +38,17 @@ function runTimers() {
   }
   return guard;
 }
+const idles = [];
+function runIdles() {
+  let guard = 0;
+  while (idles.length && guard++ < 50)
+    idles.shift()();
+  return guard;
+}
 
 const displays = [];
 let displaySignalId = 0;
+let focusWindow = null;
 const displayObj = {
   connect: (sig, cb) => { displays.push({sig, cb}); return ++displaySignalId; },
   disconnect: id => { const i = displays.findIndex(d => d.id === id); if (i >= 0) displays.splice(i, 1); },
@@ -46,6 +56,8 @@ const displayObj = {
   get_monitor_geometry: i => ({x: 0, y: 0, width: 1920, height: 1080}),
   get_primary_monitor: () => 0,
   get_tab_list: () => allWindows,
+  get_focus_window: () => focusWindow,
+  get_current_time_roundtrip: () => 12345,
 };
 const wsObj = {
   get_work_area_for_monitor: i => ({x: 0, y: 32, width: 1920, height: 1048}),
@@ -88,6 +100,8 @@ function win(o) {
       return true;
     },
     get_compositor_private() { return this.actor; },
+    activate(t) { this.activated = t; this.calls.push('activate'); },
+    located_on_workspace(ws) { return this._activeWs !== false; },
     make_above() { this.above = true; this.calls.push('make_above'); },
     unmake_above() { this.above = false; this.calls.push('unmake_above'); },
     stick() { this.on_all_workspaces = true; this.calls.push('stick'); },
@@ -379,6 +393,114 @@ const lastGrab = () => displays.filter(d => d.sig === 'grab-op-end').pop();
   const absurd = win({title: 't', cls: '', pid: 1, rect: {x: 0, y: 0, width: 1000, height: 100}});
   e._captureAspect(absurd);
   check('17d. absurd aspect (10:1) ignored', absurd._pipAspect === undefined);
+}
+
+// 18. PiP window getting focus returns focus to the browser window
+{
+  clearFiles(); timers.length = 0; idles.length = 0; allWindows.length = 0; focusWindow = null;
+  const main = win({title: 'YouTube — Яндекс Браузер', cls: 'yandex-browser', pid: 100});
+  const pip = win({title: 'Video', cls: '', pid: 100});
+  allWindows.push(main, pip);
+  const e = mkExt(true);
+  e.enable();
+  const focusCb = displays.filter(d => d.sig === 'focus-window').pop().cb;
+  focusWindow = main;
+  focusCb(displayObj, main, 1);
+  focusWindow = pip;
+  focusCb(displayObj, pip, 2);
+  runIdles();
+  check('18. PiP focus -> browser window activated',
+    main.activated === 12345 && !pip.calls.includes('activate'),
+    JSON.stringify({main: main.calls, pip: pip.calls}));
+}
+
+// 19. ordinary window focus only remembered, no activation
+{
+  clearFiles(); timers.length = 0; idles.length = 0; allWindows.length = 0; focusWindow = null;
+  const main = win({title: 'YouTube — Яндекс Браузер', cls: 'yandex-browser', pid: 100});
+  allWindows.push(main);
+  const e = mkExt(true);
+  e.enable();
+  const focusCb = displays.filter(d => d.sig === 'focus-window').pop().cb;
+  focusWindow = main;
+  focusCb(displayObj, main, 1);
+  runIdles();
+  check('19. ordinary focus: no activation, remembered',
+    main.activated === undefined && e._lastBrowserWindowByPid.get(100) === main,
+    JSON.stringify(main.calls));
+}
+
+// 20. fallback: no remembered window -> sibling with wm_class of same pid
+{
+  clearFiles(); timers.length = 0; idles.length = 0; allWindows.length = 0; focusWindow = null;
+  const main = win({title: 'YouTube — Яндекс Браузер', cls: 'yandex-browser', pid: 100});
+  const pip = win({title: 'Video', cls: '', pid: 100});
+  allWindows.push(main, pip);
+  const e = mkExt(true);
+  e.enable();
+  const focusCb = displays.filter(d => d.sig === 'focus-window').pop().cb;
+  focusWindow = pip;
+  focusCb(displayObj, pip, 2);
+  runIdles();
+  check('20. fallback finds browser window by pid+wm_class',
+    main.activated === 12345, JSON.stringify(main.calls));
+}
+
+// 21. remembered window is gone -> no activation
+{
+  clearFiles(); timers.length = 0; idles.length = 0; allWindows.length = 0; focusWindow = null;
+  const main = win({title: 'YouTube — Яндекс Браузер', cls: 'yandex-browser', pid: 100});
+  const pip = win({title: 'Video', cls: '', pid: 100});
+  allWindows.push(main, pip);
+  const e = mkExt(true);
+  e.enable();
+  const focusCb = displays.filter(d => d.sig === 'focus-window').pop().cb;
+  focusWindow = main;
+  focusCb(displayObj, main, 1);
+  main.actor = null;
+  allWindows.length = 0;
+  allWindows.push(pip);
+  focusWindow = pip;
+  focusCb(displayObj, pip, 2);
+  runIdles();
+  check('21. dead remembered window -> no activation',
+    main.activated === undefined, JSON.stringify(main.calls));
+}
+
+// 22. focus moved away before idle -> no activation
+{
+  clearFiles(); timers.length = 0; idles.length = 0; allWindows.length = 0; focusWindow = null;
+  const main = win({title: 'YouTube — Яндекс Браузер', cls: 'yandex-browser', pid: 100});
+  const pip = win({title: 'Video', cls: '', pid: 100});
+  allWindows.push(main, pip);
+  const e = mkExt(true);
+  e.enable();
+  const focusCb = displays.filter(d => d.sig === 'focus-window').pop().cb;
+  focusWindow = main;
+  focusCb(displayObj, main, 1);
+  focusWindow = pip;
+  focusCb(displayObj, pip, 2);
+  focusWindow = main;
+  runIdles();
+  check('22. focus changed before idle -> no activation',
+    main.activated === undefined, JSON.stringify(main.calls));
+}
+
+// 23. browser window on another workspace -> no activation (no yanking)
+{
+  clearFiles(); timers.length = 0; idles.length = 0; allWindows.length = 0; focusWindow = null;
+  const main = win({title: 'x — Яндекс Браузер', cls: 'yandex-browser', pid: 100});
+  main._activeWs = false;
+  const pip = win({title: 'Video', cls: '', pid: 100});
+  allWindows.push(main, pip);
+  const e = mkExt(true);
+  e.enable();
+  const focusCb = displays.filter(d => d.sig === 'focus-window').pop().cb;
+  focusWindow = pip;
+  focusCb(displayObj, pip, 2);
+  runIdles();
+  check('23. browser on another workspace -> no activation',
+    main.activated === undefined, JSON.stringify(main.calls));
 }
 
 console.log(failed === 0 ? 'ALL TESTS PASSED' : `${failed} TEST(S) FAILED`);

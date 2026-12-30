@@ -28,6 +28,11 @@ export default class PipOnTop extends Extension
     this._grabOpBeginId = global.display.connect(
       'grab-op-begin', this._onGrabOpBegin.bind(this));
 
+    /* Give keyboard focus back to the page when the PiP window receives it */
+    this._lastBrowserWindowByPid = new Map();
+    this._focusWindowId = global.display.connect(
+      'focus-window', this._onFocusWindowChanged.bind(this));
+
     this._switchWorkspaceId = global.window_manager.connect_after(
       'switch-workspace', this._onSwitchWorkspace.bind(this));
     this._onSwitchWorkspace();
@@ -49,6 +54,12 @@ export default class PipOnTop extends Extension
       global.display.disconnect(this._grabOpBeginId);
       this._grabOpBeginId = 0;
     }
+
+    if (this._focusWindowId) {
+      global.display.disconnect(this._focusWindowId);
+      this._focusWindowId = 0;
+    }
+    this._lastBrowserWindowByPid = null;
 
     if (this._lastWorkspace) {
       this._lastWorkspace.disconnect(this._windowAddedId);
@@ -130,6 +141,13 @@ export default class PipOnTop extends Extension
     if (window._isPipAble)
       this._saveGeometry(window);
 
+    if (this._lastBrowserWindowByPid) {
+      for (const [pid, w] of this._lastBrowserWindowByPid) {
+        if (w === window)
+          this._lastBrowserWindowByPid.delete(pid);
+      }
+    }
+
     if (window._notifyPipTitleId) {
       window.disconnect(window._notifyPipTitleId);
       window._notifyPipTitleId = null;
@@ -210,6 +228,87 @@ export default class PipOnTop extends Extension
       this._snapToAspect(window, prev);
     else
       this._saveGeometry(window);
+  }
+
+  _onFocusWindowChanged(display, window, timestamp)
+  {
+    if (!window)
+      return;
+
+    if (window._isPipAble) {
+      /* Clicking controls inside the PiP window leaves keyboard focus on it,
+       * so media shortcuts (arrow keys, space, etc.) never reach the page.
+       * Give the focus back to the browser window of the same process. */
+      const target = this._findBrowserWindow(window);
+      if (!target)
+        return;
+
+      /* Do not yank the user to another workspace */
+      try {
+        const workspace = global.workspace_manager.get_active_workspace();
+        if (target.located_on_workspace && !target.located_on_workspace(workspace))
+          return;
+      } catch (e) {
+        /* ignore */
+      }
+
+      const time = global.display.get_current_time_roundtrip();
+      GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        try {
+          if (window._isPipAble && global.display.get_focus_window() === window)
+            target.activate(time);
+        } catch (e) {
+          /* one of the windows is gone */
+        }
+        return GLib.SOURCE_REMOVE;
+      });
+      return;
+    }
+
+    let pid = 0;
+    try {
+      pid = window.get_pid ? window.get_pid() : 0;
+    } catch (e) {}
+    if (pid > 0 && this._lastBrowserWindowByPid)
+      this._lastBrowserWindowByPid.set(pid, window);
+  }
+
+  _findBrowserWindow(pipWindow)
+  {
+    let pid = 0;
+    try {
+      pid = pipWindow.get_pid ? pipWindow.get_pid() : 0;
+    } catch (e) {}
+
+    let candidate = null;
+    if (pid > 0 && this._lastBrowserWindowByPid)
+      candidate = this._lastBrowserWindowByPid.get(pid) || null;
+
+    if (candidate) {
+      try {
+        if (candidate.get_compositor_private && !candidate.get_compositor_private())
+          candidate = null;
+      } catch (e) {
+        candidate = null;
+      }
+    }
+    if (candidate)
+      return candidate;
+
+    /* Fallback: any regular window of the same process */
+    try {
+      const windows = global.display.get_tab_list(Meta.TabList.NORMAL_ALL, null);
+      for (const other of windows) {
+        if (other === pipWindow || other._isPipAble)
+          continue;
+        try {
+          if (other.get_pid && other.get_pid() === pid
+              && other.get_wm_class && other.get_wm_class())
+            return other;
+        } catch (e) {}
+      }
+    } catch (e) {}
+    return null;
   }
 
   _loadGeometry()
